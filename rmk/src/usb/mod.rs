@@ -67,6 +67,26 @@ enum AuxiliaryReports<W> {
 }
 
 impl<W> AuxiliaryReports<W> {
+    async fn write(
+        &mut self,
+        kind: CompositeReportType,
+        report: &impl AsInputReport,
+        write_usb: impl AsyncFnOnce(&mut W, &[u8]) -> Result<(), EndpointError>,
+    ) -> Result<usize, HidError> {
+        let mut buf = [0; COMPOSITE_WRITE_SIZE];
+        buf[0] = kind as u8;
+        let n = report
+            .serialize(&mut buf[1..])
+            .map_err(|_| HidError::ReportSerializeError)?;
+        match self {
+            Self::Usb(writer) => write_usb(writer, &buf[..n + 1])
+                .await
+                .map_err(HidError::UsbEndpointError)?,
+            Self::Custom(handler) => handler(kind, &buf[1..n + 1]),
+        }
+        Ok(n)
+    }
+
     fn as_mut(&mut self) -> AuxiliaryReports<&mut W> {
         match self {
             Self::Usb(writer) => AuxiliaryReports::Usb(writer),
@@ -136,21 +156,15 @@ impl<'d, D: Driver<'d>> UsbKeyboardWriter<'_, 'd, D> {
         kind: CompositeReportType,
         report: &R,
     ) -> Result<usize, HidError> {
-        let mut buf = [0u8; COMPOSITE_WRITE_SIZE];
-        buf[0] = kind as u8;
-        let n = report
-            .serialize(&mut buf[1..])
-            .map_err(|_| HidError::ReportSerializeError)?;
-        match &mut self.auxiliary_reports {
-            AuxiliaryReports::Usb(writer) => {
+        self.auxiliary_reports
+            .write(kind, report, async |writer, packet| {
                 // A boot-only host never drains the composite endpoint.
-                if !BOOT_MODE.load(Ordering::Relaxed) {
-                    writer.write(&buf[..n + 1]).await.map_err(HidError::UsbEndpointError)?;
+                if BOOT_MODE.load(Ordering::Relaxed) {
+                    return Ok(());
                 }
-            }
-            AuxiliaryReports::Custom(handler) => handler(kind, &buf[1..n + 1]),
-        }
-        Ok(n)
+                writer.write(packet).await
+            })
+            .await
     }
 }
 
@@ -835,9 +849,78 @@ mod tests {
     use embassy_usb::Handler;
     use embassy_usb::class::hid::device::RequestHandler;
     use rmk_types::connection::UsbState;
+    use usbd_hid::descriptor::{MediaKeyboardReport, SystemControlReport};
 
-    use super::{HidProtocolMode, OutResponse, UsbDeviceHandler, UsbRequestHandler};
+    use super::{
+        AuxiliaryReports, CompositeReportType, HidProtocolMode, OutResponse, UsbDeviceHandler, UsbRequestHandler,
+    };
+    use crate::hid::MouseReport;
     use crate::state::{current_usb_state, set_usb_state};
+
+    #[test]
+    fn auxiliary_reports_keep_usb_ids_and_forward_payloads_to_the_custom_handler() {
+        use core::sync::atomic::{AtomicU8, Ordering};
+
+        static SEEN: AtomicU8 = AtomicU8::new(0);
+        fn capture(kind: CompositeReportType, payload: &[u8]) {
+            match kind {
+                CompositeReportType::Mouse => {
+                    assert_eq!(payload, [1, 0x2c, 1, 0, 0, 0, 0, 0, 0]);
+                    SEEN.fetch_or(1, Ordering::Relaxed);
+                }
+                CompositeReportType::Media => {
+                    assert_eq!(payload, [0xe9, 0]);
+                    SEEN.fetch_or(2, Ordering::Relaxed);
+                }
+                CompositeReportType::System => {
+                    assert_eq!(payload, [0x81]);
+                    SEEN.fetch_or(4, Ordering::Relaxed);
+                }
+                _ => panic!("unexpected auxiliary report kind"),
+            }
+        }
+
+        embassy_futures::block_on(async {
+            let mouse = MouseReport {
+                buttons: 1,
+                x: 300,
+                y: 0,
+                wheel: 0,
+                pan: 0,
+            };
+            let media = MediaKeyboardReport { usage_id: 0xe9 };
+            let system = SystemControlReport { usage_id: 0x81 };
+            let mut custom: AuxiliaryReports<()> = AuxiliaryReports::Custom(capture);
+            let never_usb = async |_: &mut (), _: &[u8]| panic!("should route to custom transport");
+            assert!(matches!(
+                custom.write(CompositeReportType::Mouse, &mouse, never_usb).await,
+                Ok(9)
+            ));
+            assert!(matches!(
+                custom.write(CompositeReportType::Media, &media, never_usb).await,
+                Ok(2)
+            ));
+            assert!(matches!(
+                custom.write(CompositeReportType::System, &system, never_usb).await,
+                Ok(1)
+            ));
+            assert_eq!(SEEN.load(Ordering::Relaxed), 7);
+
+            let mut legacy = AuxiliaryReports::Usb([0; 3]);
+            let record_usb = async |destination: &mut [u8; 3], packet: &[u8]| {
+                destination.copy_from_slice(packet);
+                Ok(())
+            };
+            assert!(matches!(
+                legacy.write(CompositeReportType::Media, &media, record_usb).await,
+                Ok(2)
+            ));
+            let AuxiliaryReports::Usb(packet) = legacy else {
+                panic!("expected USB transport");
+            };
+            assert_eq!(packet, [CompositeReportType::Media as u8, 0xe9, 0]);
+        });
+    }
 
     /// A BIOS or KVM switch selects the boot protocol before it will use the
     /// keyboard; rejecting the switch strands a host that trusts the boot
