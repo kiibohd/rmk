@@ -58,6 +58,23 @@ const KEYBOARD_REPORT_SIZE: usize = crate::hid::NKRO_REPORT_SIZE;
 #[cfg(not(feature = "usb_nkro"))]
 const KEYBOARD_REPORT_SIZE: usize = 8;
 
+/// Receives a serialized auxiliary HID payload without its report ID.
+pub type AuxiliaryReportHandler = fn(CompositeReportType, &[u8]);
+
+enum AuxiliaryReports<W> {
+    Usb(W),
+    Custom(AuxiliaryReportHandler),
+}
+
+impl<W> AuxiliaryReports<W> {
+    fn as_mut(&mut self) -> AuxiliaryReports<&mut W> {
+        match self {
+            Self::Usb(writer) => AuxiliaryReports::Usb(writer),
+            Self::Custom(handler) => AuxiliaryReports::Custom(*handler),
+        }
+    }
+}
+
 /// Serves one framed session over the USB byte stream: the keyboard's Vial or
 /// Rynk service, the dongle's router, or `()` in a build that serves none.
 /// Which one is a type parameter of [`UsbTransport`], so only the attached one
@@ -79,7 +96,7 @@ impl HostSession for () {
 /// concurrently without moving the whole transport into one task.
 pub(crate) struct UsbKeyboardWriter<'a, 'd, D: Driver<'d>> {
     pub(crate) keyboard_writer: &'a mut HidWriter<'d, D, KEYBOARD_REPORT_SIZE>,
-    pub(crate) other_writer: &'a mut HidWriter<'d, D, COMPOSITE_WRITE_SIZE>,
+    auxiliary_reports: AuxiliaryReports<&'a mut HidWriter<'d, D, COMPOSITE_WRITE_SIZE>>,
     #[cfg(feature = "steno")]
     pub(crate) steno_writer: &'a mut HidWriter<'d, D, 9>,
 }
@@ -124,15 +141,15 @@ impl<'d, D: Driver<'d>> UsbKeyboardWriter<'_, 'd, D> {
         let n = report
             .serialize(&mut buf[1..])
             .map_err(|_| HidError::ReportSerializeError)?;
-        // A boot protocol host never drains this endpoint, and a blocked write here
-        // would hold up the keyboard reports queued behind it.
-        if BOOT_MODE.load(Ordering::Relaxed) {
-            return Ok(n);
+        match &mut self.auxiliary_reports {
+            AuxiliaryReports::Usb(writer) => {
+                // A boot-only host never drains the composite endpoint.
+                if !BOOT_MODE.load(Ordering::Relaxed) {
+                    writer.write(&buf[..n + 1]).await.map_err(HidError::UsbEndpointError)?;
+                }
+            }
+            AuxiliaryReports::Custom(handler) => handler(kind, &buf[1..n + 1]),
         }
-        self.other_writer
-            .write(&buf[0..n + 1])
-            .await
-            .map_err(HidError::UsbEndpointError)?;
         Ok(n)
     }
 }
@@ -286,7 +303,7 @@ pub struct UsbTransport<'a, D: Driver<'static>, S = ()> {
     device: UsbDevice<'static, D>,
     keyboard_reader: HidReader<'static, D, 1>,
     keyboard_writer: HidWriter<'static, D, KEYBOARD_REPORT_SIZE>,
-    other_writer: HidWriter<'static, D, COMPOSITE_WRITE_SIZE>,
+    auxiliary_reports: AuxiliaryReports<HidWriter<'static, D, COMPOSITE_WRITE_SIZE>>,
     #[cfg(feature = "steno")]
     steno_writer: HidWriter<'static, D, 9>,
     /// Taken by `run`: the logger future consumes the CDC class.
@@ -315,6 +332,7 @@ impl<'a, D: Driver<'static>> UsbTransport<'a, D> {
             driver,
             device_config,
             DESCRIPTORS.init_with(|| [0; SIZE]),
+            None,
             #[cfg(feature = "dfu_split")]
             num_peripherals,
         )
@@ -336,6 +354,25 @@ impl<'a, D: Driver<'static>> UsbTransport<'a, D> {
     ///
     /// On ESP32-S3 and ESP32-S31, the third argument is a packet size such as `64`.
     pub fn builder(driver: D, device_config: DeviceConfig<'static>) -> UsbTransportBuilder<D> {
+        Self::build_with_auxiliary_handler(driver, device_config, None)
+    }
+
+    /// Route mouse, consumer, and system reports through a custom handler.
+    /// The standard auxiliary HID interface is omitted. Register any custom
+    /// USB class using the returned builder before building the transport.
+    pub fn builder_with_auxiliary_handler(
+        driver: D,
+        device_config: DeviceConfig<'static>,
+        handler: AuxiliaryReportHandler,
+    ) -> UsbTransportBuilder<D> {
+        Self::build_with_auxiliary_handler(driver, device_config, Some(handler))
+    }
+
+    fn build_with_auxiliary_handler(
+        driver: D,
+        device_config: DeviceConfig<'static>,
+        handler: Option<AuxiliaryReportHandler>,
+    ) -> UsbTransportBuilder<D> {
         // A CDC ACM function costs ~66 descriptor bytes, an extra HID interface ~40.
         const SIZE: usize = (DEFAULT_CONFIG_DESC_SIZE + 256) * CONFIG_DESC_COPIES;
         static DESCRIPTORS: StaticCell<[u8; SIZE]> = StaticCell::new();
@@ -343,6 +380,7 @@ impl<'a, D: Driver<'static>> UsbTransport<'a, D> {
             driver,
             device_config,
             DESCRIPTORS.init_with(|| [0; SIZE]),
+            handler,
             #[cfg(feature = "dfu_split")]
             crate::NUM_SPLIT_PERIPHERALS,
         )
@@ -353,7 +391,7 @@ impl<'a, D: Driver<'static>> UsbTransport<'a, D> {
 pub struct UsbTransportBuilder<D: Driver<'static>> {
     builder: Builder<'static, D>,
     keyboard_rw: HidReaderWriter<'static, D, 1, KEYBOARD_REPORT_SIZE>,
-    other_writer: HidWriter<'static, D, COMPOSITE_WRITE_SIZE>,
+    auxiliary_reports: AuxiliaryReports<HidWriter<'static, D, COMPOSITE_WRITE_SIZE>>,
     #[cfg(feature = "steno")]
     steno_writer: HidWriter<'static, D, 9>,
     #[cfg(feature = "usb_log")]
@@ -371,6 +409,7 @@ impl<D: Driver<'static>> UsbTransportBuilder<D> {
         driver: D,
         device_config: DeviceConfig<'static>,
         descriptor_buf: &'static mut [u8],
+        handler: Option<AuxiliaryReportHandler>,
         #[cfg(feature = "dfu_split")] num_peripherals: usize,
     ) -> Self {
         #[cfg(feature = "_dfu")]
@@ -388,7 +427,10 @@ impl<D: Driver<'static>> UsbTransportBuilder<D> {
             ::embassy_usb::class::hid::HidSubclass::Boot,
             ::embassy_usb::class::hid::HidBootProtocol::Keyboard
         );
-        let other_writer = add_usb_writer!(&mut builder, CompositeReport, COMPOSITE_WRITE_SIZE, 16);
+        let auxiliary_reports = match handler {
+            Some(handler) => AuxiliaryReports::Custom(handler),
+            None => AuxiliaryReports::Usb(add_usb_writer!(&mut builder, CompositeReport, COMPOSITE_WRITE_SIZE, 16)),
+        };
         #[cfg(feature = "steno")]
         let steno_writer = add_usb_writer!(&mut builder, StenoReport, 9, 16);
         #[cfg(feature = "usb_log")]
@@ -411,7 +453,7 @@ impl<D: Driver<'static>> UsbTransportBuilder<D> {
         Self {
             builder,
             keyboard_rw,
-            other_writer,
+            auxiliary_reports,
             #[cfg(feature = "steno")]
             steno_writer,
             #[cfg(feature = "usb_log")]
@@ -436,7 +478,7 @@ impl<D: Driver<'static>> UsbTransportBuilder<D> {
             device: self.builder.build(),
             keyboard_reader,
             keyboard_writer,
-            other_writer: self.other_writer,
+            auxiliary_reports: self.auxiliary_reports,
             #[cfg(feature = "steno")]
             steno_writer: self.steno_writer,
             #[cfg(feature = "usb_log")]
@@ -476,7 +518,7 @@ impl<'a, D: Driver<'static>, S> UsbTransport<'a, D, S> {
             device: self.device,
             keyboard_reader: self.keyboard_reader,
             keyboard_writer: self.keyboard_writer,
-            other_writer: self.other_writer,
+            auxiliary_reports: self.auxiliary_reports,
             #[cfg(feature = "steno")]
             steno_writer: self.steno_writer,
             #[cfg(feature = "usb_log")]
@@ -496,7 +538,7 @@ impl<D: Driver<'static>, S: HostSession> Runnable for UsbTransport<'_, D, S> {
             device,
             keyboard_reader,
             keyboard_writer,
-            other_writer,
+            auxiliary_reports,
             #[cfg(feature = "steno")]
             steno_writer,
             #[cfg(feature = "usb_log")]
@@ -525,7 +567,7 @@ impl<D: Driver<'static>, S: HostSession> Runnable for UsbTransport<'_, D, S> {
 
         let mut writer = UsbKeyboardWriter {
             keyboard_writer,
-            other_writer,
+            auxiliary_reports: auxiliary_reports.as_mut(),
             #[cfg(feature = "steno")]
             steno_writer,
         };
