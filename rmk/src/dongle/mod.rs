@@ -739,13 +739,19 @@ impl KeyboardCharacteristics {
     /// The HID report a notification carries, or `None`. BLE report bytes match
     /// the USB layout, so the handle alone tells the report type.
     fn report(&self, handle: u16, data: &[u8]) -> Option<Report> {
-        if handle == self.keyboard_input.handle && data.len() >= 8 {
+        #[cfg(feature = "ble_nkro")]
+        if handle == self.keyboard_input.handle {
+            if let Ok(bitmap) = data.try_into() {
+                return Some(Report::KeyboardReport(KeyboardReport::from_nkro_report(bitmap)));
+            }
+        }
+        if handle == self.keyboard_input.handle && data.len() == 8 {
             Some(Report::KeyboardReport(KeyboardReport {
                 modifier: data[0],
                 reserved: 0,
                 leds: 0,
                 keycodes: data[2..8].try_into().unwrap(),
-                #[cfg(feature = "usb_nkro")]
+                #[cfg(any(feature = "usb_nkro", feature = "ble_nkro"))]
                 nkro: [0; crate::hid::NKRO_REPORT_SIZE - 1],
             }))
         } else if handle == self.mouse.handle && data.len() >= MOUSE_REPORT_SIZE {

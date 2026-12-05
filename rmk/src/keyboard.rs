@@ -130,9 +130,9 @@ pub struct Keyboard<'a> {
     fork_keep_mask: ModifierCombination, // aggregate here the explicit modifiers pressed since the last fork activations
 
     /// Current registered keys, ordered by the press time
-    #[cfg(not(feature = "usb_nkro"))]
+    #[cfg(not(any(feature = "usb_nkro", feature = "ble_nkro")))]
     registered: Vec<RegisteredKey, 16>,
-    #[cfg(feature = "usb_nkro")]
+    #[cfg(any(feature = "usb_nkro", feature = "ble_nkro"))]
     registered: Vec<RegisteredKey, 128>,
 
     /// Mouse state (report, acceleration, repeat counters, repeat deadlines)
@@ -1636,10 +1636,10 @@ impl<'a> Keyboard<'a> {
             reserved: 0,
             leds: LOCK_LED_STATES.load(core::sync::atomic::Ordering::Relaxed),
             keycodes,
-            #[cfg(feature = "usb_nkro")]
+            #[cfg(any(feature = "usb_nkro", feature = "ble_nkro"))]
             nkro: [0; crate::hid::NKRO_REPORT_SIZE - 1],
         };
-        #[cfg(feature = "usb_nkro")]
+        #[cfg(any(feature = "usb_nkro", feature = "ble_nkro"))]
         let report = {
             let mut report = report;
             for key in &self.registered {
@@ -1676,11 +1676,11 @@ impl<'a> Keyboard<'a> {
         // A press repeated without a release (a lost release, or a macro pressing a
         // key twice) replaces the old entry.
         self.registered.retain(|k| !k.matches(&key));
-        #[cfg(not(feature = "usb_nkro"))]
+        #[cfg(not(any(feature = "usb_nkro", feature = "ble_nkro")))]
         let keys = self.registered.iter().filter(|k| k.keycode != HidKeyCode::No).count();
-        #[cfg(not(feature = "usb_nkro"))]
+        #[cfg(not(any(feature = "usb_nkro", feature = "ble_nkro")))]
         let full = (key.keycode != HidKeyCode::No && keys >= 6) || self.registered.is_full();
-        #[cfg(feature = "usb_nkro")]
+        #[cfg(any(feature = "usb_nkro", feature = "ble_nkro"))]
         let full = self.registered.is_full();
         if full {
             warn!("Keyboard report full, dropped {:?}", key.keycode);

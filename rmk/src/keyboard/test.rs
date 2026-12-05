@@ -838,7 +838,7 @@ fn test_fork_with_held_mouse_button() {
     block_on(main);
 }
 
-#[cfg(feature = "usb_nkro")]
+#[cfg(any(feature = "usb_nkro", feature = "ble_nkro"))]
 #[test]
 fn tracks_seven_held_keys_and_releases_each_independently() {
     block_on(async {

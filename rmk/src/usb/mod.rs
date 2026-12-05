@@ -148,7 +148,7 @@ impl<'d, D: Driver<'d>> HidWriterTrait for UsbKeyboardWriter<'_, 'd, D> {
                 let n = if BOOT_MODE.load(Ordering::Relaxed) {
                     keyboard_report.usb_boot_report(&mut buf)
                 } else {
-                    keyboard_report.usb_report(&mut buf);
+                    keyboard_report.nkro_report(&mut buf);
                     buf.len()
                 };
                 #[cfg(not(feature = "usb_nkro"))]

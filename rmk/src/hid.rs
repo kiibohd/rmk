@@ -9,40 +9,47 @@ use serde::Serialize;
 use usbd_hid::descriptor::generator_prelude::*;
 use usbd_hid::descriptor::{AsInputReport, BufferOverflow, MediaKeyboardReport, SystemControlReport};
 
-/// KeyboardReport describes a report and its companion descriptor that can be
-/// used to send keyboard button presses to a host and receive the status of the
-/// keyboard LEDs.
 #[cfg(not(feature = "usb_nkro"))]
-#[gen_hid_descriptor(
-    (collection = APPLICATION, usage_page = GENERIC_DESKTOP, usage = KEYBOARD) = {
-        (usage_page = KEYBOARD, usage_min = 0xE0, usage_max = 0xE7) = {
-            #[packed_bits = 8] #[item_settings(data,variable,absolute)] modifier=input;
-        };
-        (logical_min = 0,) = {
-            #[item_settings(constant,variable,absolute)] reserved=input;
-        };
-        (usage_page = LEDS, usage_min = 0x01, usage_max = 0x05) = {
-            #[packed_bits = 5] #[item_settings(data,variable,absolute)] leds=output;
-        };
-        (usage_page = KEYBOARD, usage_min = 0x00, usage_max = 0xDD) = {
-            #[item_settings(data,array,absolute)] keycodes=input;
-        };
-    }
-)]
-#[allow(dead_code)]
-#[derive(Default)]
-#[cfg_attr(feature = "defmt", derive(defmt::Format))]
-pub struct KeyboardReport {
-    pub modifier: u8, // ModifierCombination
-    pub reserved: u8,
-    pub leds: u8, // LedIndicator
-    pub keycodes: [u8; 6],
+macro_rules! legacy_keyboard_report {
+    ($vis:vis $name:ident) => {
+        #[gen_hid_descriptor(
+            (collection = APPLICATION, usage_page = GENERIC_DESKTOP, usage = KEYBOARD) = {
+                (usage_page = KEYBOARD, usage_min = 0xE0, usage_max = 0xE7) = {
+                    #[packed_bits = 8] #[item_settings(data,variable,absolute)] modifier=input;
+                };
+                (logical_min = 0,) = {
+                    #[item_settings(constant,variable,absolute)] reserved=input;
+                };
+                (usage_page = LEDS, usage_min = 0x01, usage_max = 0x05) = {
+                    #[packed_bits = 5] #[item_settings(data,variable,absolute)] leds=output;
+                };
+                (usage_page = KEYBOARD, usage_min = 0x00, usage_max = 0xDD) = {
+                    #[item_settings(data,array,absolute)] keycodes=input;
+                };
+            }
+        )]
+        #[allow(dead_code)]
+        #[derive(Default)]
+        #[cfg_attr(feature = "defmt", derive(defmt::Format))]
+        $vis struct $name {
+            pub modifier: u8, // ModifierCombination
+            pub reserved: u8,
+            pub leds: u8, // LedIndicator
+            pub keycodes: [u8; 6],
+        }
+    };
 }
 
-#[cfg(feature = "usb_nkro")]
+#[cfg(not(any(feature = "usb_nkro", feature = "ble_nkro")))]
+legacy_keyboard_report!(pub KeyboardReport);
+
+#[cfg(all(feature = "ble_nkro", not(feature = "usb_nkro")))]
+legacy_keyboard_report!(LegacyKeyboardReport);
+
+#[cfg(any(feature = "usb_nkro", feature = "ble_nkro"))]
 pub(crate) const NKRO_REPORT_SIZE: usize = 29;
 
-#[cfg(feature = "usb_nkro")]
+#[cfg(any(feature = "usb_nkro", feature = "ble_nkro"))]
 #[derive(Default, Debug, Clone, Copy, Eq, PartialEq)]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
 pub struct KeyboardReport {
@@ -53,7 +60,7 @@ pub struct KeyboardReport {
     pub nkro: [u8; NKRO_REPORT_SIZE - 1],
 }
 
-#[cfg(feature = "usb_nkro")]
+#[cfg(any(feature = "usb_nkro", feature = "ble_nkro"))]
 impl KeyboardReport {
     pub(crate) fn set_nkro_usage(&mut self, usage: u8) {
         if let 0x04..=0xdf = usage {
@@ -62,7 +69,7 @@ impl KeyboardReport {
         }
     }
 
-    pub(crate) fn usb_report(&self, report: &mut [u8; NKRO_REPORT_SIZE]) {
+    pub(crate) fn nkro_report(&self, report: &mut [u8; NKRO_REPORT_SIZE]) {
         report[0] = self.modifier;
         let mut keys = *self;
         for usage in self.keycodes {
@@ -71,6 +78,31 @@ impl KeyboardReport {
         report[1..].copy_from_slice(&keys.nkro);
     }
 
+    #[cfg(all(feature = "ble_nkro", any(feature = "dongle", test)))]
+    pub(crate) fn from_nkro_report(report: &[u8; NKRO_REPORT_SIZE]) -> Self {
+        let mut keys = Self {
+            modifier: report[0],
+            ..Self::default()
+        };
+        keys.nkro.copy_from_slice(&report[1..]);
+        // The high bits of the final byte are descriptor padding.
+        keys.nkro[NKRO_REPORT_SIZE - 2] &= 0x0f;
+
+        let mut slots = keys.keycodes.iter_mut();
+        for (index, &byte) in keys.nkro.iter().enumerate() {
+            let mut bits = byte;
+            while bits != 0 {
+                let Some(slot) = slots.next() else {
+                    return keys;
+                };
+                *slot = (4 + index * 8 + bits.trailing_zeros() as usize) as u8;
+                bits &= bits - 1;
+            }
+        }
+        keys
+    }
+
+    #[cfg(feature = "usb_nkro")]
     pub(crate) fn usb_boot_report(&self, report: &mut [u8; NKRO_REPORT_SIZE]) -> usize {
         report[..8].copy_from_slice(&self.boot_bytes());
         if self.nkro.iter().map(|byte| byte.count_ones()).sum::<u32>() > 6 {
@@ -85,7 +117,7 @@ impl KeyboardReport {
     }
 }
 
-#[cfg(feature = "usb_nkro")]
+#[cfg(any(feature = "usb_nkro", feature = "ble_nkro"))]
 impl AsInputReport for KeyboardReport {
     fn serialize(&self, buffer: &mut [u8]) -> Result<usize, BufferOverflow> {
         buffer
@@ -96,18 +128,28 @@ impl AsInputReport for KeyboardReport {
     }
 }
 
+#[cfg(any(feature = "usb_nkro", feature = "ble_nkro"))]
+const NKRO_DESCRIPTOR: &[u8] = &[
+    0x05, 0x01, 0x09, 0x06, 0xa1, 0x01, // Generic Desktop Keyboard
+    0x05, 0x07, 0x19, 0xe0, 0x29, 0xe7, // Modifier usages
+    0x15, 0x00, 0x25, 0x01, 0x75, 0x01, 0x95, 0x08, 0x81, 0x02, 0x19, 0x04, 0x29, 0xdf, 0x95, 0xdc, 0x81,
+    0x02, // 220 key bits
+    0x95, 0x04, 0x81, 0x03, // Input padding
+    0x05, 0x08, 0x19, 0x01, 0x29, 0x05, 0x95, 0x05, 0x91, 0x02, // LEDs
+    0x95, 0x03, 0x91, 0x03, 0xc0,
+];
+
 #[cfg(feature = "usb_nkro")]
 impl SerializedDescriptor for KeyboardReport {
     fn desc() -> &'static [u8] {
-        &[
-            0x05, 0x01, 0x09, 0x06, 0xa1, 0x01, // Generic Desktop Keyboard
-            0x05, 0x07, 0x19, 0xe0, 0x29, 0xe7, // Modifier usages
-            0x15, 0x00, 0x25, 0x01, 0x75, 0x01, 0x95, 0x08, 0x81, 0x02, 0x19, 0x04, 0x29, 0xdf, 0x95, 0xdc, 0x81,
-            0x02, // 220 key bits
-            0x95, 0x04, 0x81, 0x03, // Input padding
-            0x05, 0x08, 0x19, 0x01, 0x29, 0x05, 0x95, 0x05, 0x91, 0x02, // LEDs
-            0x95, 0x03, 0x91, 0x03, 0xc0,
-        ]
+        NKRO_DESCRIPTOR
+    }
+}
+
+#[cfg(all(feature = "ble_nkro", not(feature = "usb_nkro")))]
+impl SerializedDescriptor for KeyboardReport {
+    fn desc() -> &'static [u8] {
+        LegacyKeyboardReport::desc()
     }
 }
 
@@ -123,6 +165,8 @@ mod keyboard_report_tests {
             reserved: 0,
             leds: 0,
             keycodes: [4, 5, 6, 7, 8, 9],
+            #[cfg(feature = "ble_nkro")]
+            nkro: [0; NKRO_REPORT_SIZE - 1],
         };
         let mut wire = [0; 8];
         assert_eq!(AsInputReport::serialize(&keys, &mut wire).unwrap(), 8);
@@ -142,7 +186,7 @@ mod keyboard_report_tests {
             keys.set_nkro_usage(usage);
         }
         let mut usb = [0; NKRO_REPORT_SIZE];
-        keys.usb_report(&mut usb);
+        keys.nkro_report(&mut usb);
         assert_eq!(usb[..2], [2, 0x7f]);
         assert_eq!(keys.usb_boot_report(&mut usb), 8);
         assert_eq!(usb[..8], [2, 0, 1, 1, 1, 1, 1, 1]);
@@ -510,16 +554,92 @@ pub struct BleCompositeReport {
     pub(crate) system_usage_id: u8,
 }
 
+#[cfg(all(feature = "_ble", not(feature = "ble_nkro")))]
+pub(crate) const BLE_KEYBOARD_REPORT_SIZE: usize = 8;
+
+#[cfg(feature = "ble_nkro")]
+pub(crate) const BLE_KEYBOARD_REPORT_SIZE: usize = NKRO_REPORT_SIZE;
+
+#[cfg(feature = "ble_nkro")]
+// The legacy map starts with the keyboard collection. Find its end by
+// walking HID items so a payload byte equal to End Collection is skipped.
+const fn ble_auxiliary_offset() -> usize {
+    let legacy = &BleCompositeReport::DESC;
+    let mut offset = 0;
+    while offset < legacy.len() {
+        let item = legacy[offset];
+        if item == 0xc0 {
+            return offset + 1;
+        }
+        let length = (item & 3) as usize;
+        offset += 1 + if length == 3 { 4 } else { length };
+    }
+    panic!("BLE report map has no keyboard collection");
+}
+
+#[cfg(feature = "ble_nkro")]
+const BLE_NKRO_REPORT_MAP: [u8; NKRO_DESCRIPTOR.len() + 2 + BleCompositeReport::DESC.len() - ble_auxiliary_offset()] = {
+    let mut map = [0; NKRO_DESCRIPTOR.len() + 2 + BleCompositeReport::DESC.len() - ble_auxiliary_offset()];
+    let mut offset = 0;
+    while offset < NKRO_DESCRIPTOR.len() {
+        let dest = if offset < 6 { offset } else { offset + 2 };
+        map[dest] = NKRO_DESCRIPTOR[offset];
+        offset += 1;
+    }
+    map[6] = 0x85;
+    map[7] = CompositeReportType::Keyboard as u8;
+    let from = ble_auxiliary_offset();
+    let mut offset = from;
+    while offset < BleCompositeReport::DESC.len() {
+        map[NKRO_DESCRIPTOR.len() + 2 + offset - from] = BleCompositeReport::DESC[offset];
+        offset += 1;
+    }
+    map
+};
+
+#[cfg(feature = "_ble")]
+pub(crate) fn ble_report_map() -> &'static [u8] {
+    #[cfg(feature = "ble_nkro")]
+    return &BLE_NKRO_REPORT_MAP;
+    #[cfg(not(feature = "ble_nkro"))]
+    return BleCompositeReport::desc();
+}
+
 #[cfg(all(test, feature = "_ble"))]
 mod ble_report_map_tests {
-    use usbd_hid::descriptor::SerializedDescriptor;
 
-    use super::BleCompositeReport;
+    use super::ble_report_map;
+
+    #[cfg(feature = "ble_nkro")]
+    #[test]
+    fn ble_keyboard_bitmap_matches_the_report_map_and_round_trips() {
+        use super::{BLE_KEYBOARD_REPORT_SIZE, KeyboardReport};
+        let mut keys = KeyboardReport {
+            modifier: 2,
+            ..KeyboardReport::default()
+        };
+        for usage in 4..=10 {
+            keys.set_nkro_usage(usage);
+        }
+        keys.set_nkro_usage(0xdf);
+        let mut wire = [0; BLE_KEYBOARD_REPORT_SIZE];
+        keys.nkro_report(&mut wire);
+        assert_eq!(wire[..2], [2, 0x7f]);
+        assert_eq!(wire[28], 0x08);
+
+        let decoded = KeyboardReport::from_nkro_report(&wire);
+        assert_eq!(decoded.nkro, keys.nkro);
+        assert_eq!(decoded.keycodes, [4, 5, 6, 7, 8, 9]);
+
+        let map = ble_report_map();
+        assert_eq!(&map[6..8], &[0x85, 1]);
+        assert!(map.windows(4).any(|item| item == [0x95, 0xdc, 0x81, 0x02]));
+    }
 
     /// Pins the report map: the report ids must match `CompositeReportType`.
     #[test]
     fn ble_report_map_matches_service_definition() {
-        let desc = BleCompositeReport::desc();
+        let desc = ble_report_map();
         fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
             haystack.windows(needle.len()).position(|w| w == needle)
         }

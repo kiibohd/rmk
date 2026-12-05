@@ -28,7 +28,7 @@ use crate::event::DONGLE_EVENT_MAX;
 use crate::hid::RynkHidReport;
 #[cfg(feature = "vial")]
 use crate::hid::ViaReport;
-use crate::hid::{BleCompositeReport, CompositeReportType, MOUSE_REPORT_SIZE, Report};
+use crate::hid::{BLE_KEYBOARD_REPORT_SIZE, CompositeReportType, MOUSE_REPORT_SIZE, Report, ble_report_map};
 
 /// Keep GAP/GATT first and append other services to preserve bonded hosts' cached handles.
 #[gatt_server(mutex_type = NoopRawMutex, connections_max = crate::ble::NUM_HOST_LINKS)]
@@ -244,7 +244,7 @@ pub(crate) struct HidService {
     #[characteristic(uuid = "2a4a", read, value = [0x01, 0x01, 0x00, 0x03])]
     pub(crate) hid_info: [u8; 4],
     // A `&'static` read-only value is served from flash instead of a RAM copy.
-    #[characteristic(uuid = "2a4b", read, value = BleCompositeReport::desc())]
+    #[characteristic(uuid = "2a4b", read, value = ble_report_map())]
     pub(crate) report_map: &'static [u8],
     #[characteristic(uuid = "2a4c", write_without_response)]
     pub(crate) hid_control_point: u8,
@@ -252,7 +252,7 @@ pub(crate) struct HidService {
     pub(crate) protocol_mode: u8,
     #[descriptor(uuid = "2908", read, value = [CompositeReportType::Keyboard as u8, 1u8])]
     #[characteristic(uuid = "2a4d", read, notify)]
-    pub(crate) input_keyboard: [u8; 8],
+    pub(crate) input_keyboard: [u8; BLE_KEYBOARD_REPORT_SIZE],
     #[descriptor(uuid = "2908", read, value = [CompositeReportType::Keyboard as u8, 2u8])]
     #[characteristic(uuid = "2a4d", read, write, write_without_response)]
     pub(crate) output_keyboard: [u8; 1],
@@ -294,7 +294,16 @@ impl HidConnection<'_, '_, '_> {
                 return Ok(());
             }
         };
-        // The mouse report is the longest one.
+        #[cfg(feature = "ble_nkro")]
+        if let Report::KeyboardReport(keys) = report {
+            // ATT notifications spend three bytes on the opcode and handle.
+            if usize::from(self.conn.raw().att_mtu()) < BLE_KEYBOARD_REPORT_SIZE + 3 {
+                return Err(trouble_host::Error::InvalidValue);
+            }
+            let mut buf = [0; BLE_KEYBOARD_REPORT_SIZE];
+            keys.nkro_report(&mut buf);
+            return characteristic.notify_raw(self.conn, &buf, true).await;
+        }
         let mut buf = [0u8; MOUSE_REPORT_SIZE];
         let buf = &mut buf[..len];
         report.serialize(buf).map_err(|_| trouble_host::Error::InvalidValue)?;
